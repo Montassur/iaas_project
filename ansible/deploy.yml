@@ -1,0 +1,320 @@
+---
+- name: Deploy E-Commerce Application
+  hosts: web
+  become: yes
+  vars:
+    docker_compose_version: "2.24.0"
+    app_directory: "/opt/ecommerce"
+
+  tasks:
+    - name: Update system packages
+      yum:
+        name: "*"
+        state: latest
+        update_cache: yes
+
+    - name: Install required packages
+      yum:
+        name:
+          - docker
+          - git
+          - python3
+          - python3-pip
+        state: present
+
+    - name: Install Docker Python library
+      pip:
+        name:
+          - docker
+          - docker-compose
+        executable: pip3
+
+    - name: Start and enable Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ec2-user to docker group
+      user:
+        name: ec2-user
+        groups: docker
+        append: yes
+
+    - name: Create application directory
+      file:
+        path: "{{ app_directory }}"
+        state: directory
+        mode: '0755'
+
+    - name: Create Docker Compose file
+      copy:
+        dest: "{{ app_directory }}/docker-compose.yml"
+        content: |
+          version: '3.8'
+          
+          services:
+            mongodb:
+              image: mongo:7.0
+              container_name: ecommerce-mongodb
+              restart: always
+              environment:
+                MONGO_INITDB_ROOT_USERNAME: admin
+                MONGO_INITDB_ROOT_PASSWORD: password123
+                MONGO_INITDB_DATABASE: ecommerce
+              volumes:
+                - mongodb_data:/data/db
+              networks:
+                - ecommerce-network
+          
+            nodejs-app:
+              image: node:18-alpine
+              container_name: ecommerce-app
+              restart: always
+              working_dir: /app
+              volumes:
+                - ./app:/app
+              command: sh -c "npm install && npm start"
+              environment:
+                - NODE_ENV=production
+                - MONGODB_URI=mongodb://admin:password123@mongodb:27017/ecommerce?authSource=admin
+                - PORT=3000
+              depends_on:
+                - mongodb
+              networks:
+                - ecommerce-network
+          
+            nginx:
+              image: nginx:alpine
+              container_name: ecommerce-nginx
+              restart: always
+              ports:
+                - "80:80"
+              volumes:
+                - ./nginx.conf:/etc/nginx/nginx.conf:ro
+              depends_on:
+                - nodejs-app
+              networks:
+                - ecommerce-network
+          
+          volumes:
+            mongodb_data:
+          
+          networks:
+            ecommerce-network:
+              driver: bridge
+
+    - name: Create Nginx configuration
+      copy:
+        dest: "{{ app_directory }}/nginx.conf"
+        content: |
+          events {
+              worker_connections 1024;
+          }
+          
+          http {
+              upstream nodejs_app {
+                  server nodejs-app:3000;
+              }
+          
+              server {
+                  listen 80;
+                  server_name _;
+          
+                  location / {
+                      proxy_pass http://nodejs_app;
+                      proxy_http_version 1.1;
+                      proxy_set_header Upgrade $http_upgrade;
+                      proxy_set_header Connection 'upgrade';
+                      proxy_set_header Host $host;
+                      proxy_set_header X-Real-IP $remote_addr;
+                      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                      proxy_cache_bypass $http_upgrade;
+                  }
+              }
+          }
+
+    - name: Create application directory
+      file:
+        path: "{{ app_directory }}/app"
+        state: directory
+        mode: '0755'
+
+    - name: Create Node.js package.json
+      copy:
+        dest: "{{ app_directory }}/app/package.json"
+        content: |
+          {
+            "name": "ecommerce-app",
+            "version": "1.0.0",
+            "description": "Simple E-Commerce Application",
+            "main": "server.js",
+            "scripts": {
+              "start": "node server.js"
+            },
+            "dependencies": {
+              "express": "^4.18.2",
+              "mongoose": "^8.0.0"
+            }
+          }
+
+    - name: Create Node.js application
+      copy:
+        dest: "{{ app_directory }}/app/server.js"
+        content: |
+          const express = require('express');
+          const mongoose = require('mongoose');
+          
+          const app = express();
+          const PORT = process.env.PORT || 3000;
+          const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/ecommerce';
+          
+          // Middleware
+          app.use(express.json());
+          app.use(express.static('public'));
+          
+          // MongoDB Connection
+          mongoose.connect(MONGODB_URI, {
+            useNewUrlParser: true,
+            useUnifiedTopology: true
+          }).then(() => {
+            console.log('Connected to MongoDB');
+          }).catch(err => {
+            console.error('MongoDB connection error:', err);
+          });
+          
+          // Product Schema
+          const productSchema = new mongoose.Schema({
+            name: String,
+            price: Number,
+            description: String
+          });
+          
+          const Product = mongoose.model('Product', productSchema);
+          
+          // Initialize sample products
+          const initializeProducts = async () => {
+            const count = await Product.countDocuments();
+            if (count === 0) {
+              await Product.insertMany([
+                { name: 'Laptop', price: 1200, description: 'High-performance laptop' },
+                { name: 'Phone', price: 800, description: 'Latest smartphone' },
+                { name: 'Tablet', price: 500, description: 'Portable tablet' },
+                { name: 'Headphones', price: 150, description: 'Wireless headphones' }
+              ]);
+              console.log('Sample products initialized');
+            }
+          };
+          
+          initializeProducts();
+          
+          // Routes
+          app.get('/', (req, res) => {
+            res.send(`
+              <!DOCTYPE html>
+              <html>
+              <head>
+                <title>E-Commerce Store</title>
+                <style>
+                  body {
+                    font-family: Arial, sans-serif;
+                    max-width: 1200px;
+                    margin: 0 auto;
+                    padding: 20px;
+                    background-color: #f5f5f5;
+                  }
+                  h1 {
+                    color: #333;
+                    text-align: center;
+                  }
+                  .products {
+                    display: grid;
+                    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+                    gap: 20px;
+                    margin-top: 30px;
+                  }
+                  .product {
+                    background: white;
+                    padding: 20px;
+                    border-radius: 8px;
+                    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+                  }
+                  .product h3 {
+                    margin-top: 0;
+                    color: #2c3e50;
+                  }
+                  .price {
+                    color: #27ae60;
+                    font-size: 24px;
+                    font-weight: bold;
+                  }
+                  .description {
+                    color: #7f8c8d;
+                    margin: 10px 0;
+                  }
+                </style>
+              </head>
+              <body>
+                <h1>🛒 E-Commerce Store</h1>
+                <div id="products" class="products"></div>
+                
+                <script>
+                  fetch('/api/products')
+                    .then(res => res.json())
+                    .then(products => {
+                      const container = document.getElementById('products');
+                      products.forEach(product => {
+                        const div = document.createElement('div');
+                        div.className = 'product';
+                        div.innerHTML = \`
+                          <h3>\${product.name}</h3>
+                          <p class="description">\${product.description}</p>
+                          <p class="price">$\${product.price}</p>
+                        \`;
+                        container.appendChild(div);
+                      });
+                    });
+                </script>
+              </body>
+              </html>
+            `);
+          });
+          
+          app.get('/api/products', async (req, res) => {
+            try {
+              const products = await Product.find();
+              res.json(products);
+            } catch (err) {
+              res.status(500).json({ error: err.message });
+            }
+          });
+          
+          app.get('/health', (req, res) => {
+            res.json({ status: 'healthy', timestamp: new Date() });
+          });
+          
+          app.listen(PORT, () => {
+            console.log(\`Server running on port \${PORT}\`);
+          });
+
+    - name: Stop existing containers
+      shell: docker-compose down
+      args:
+        chdir: "{{ app_directory }}"
+      ignore_errors: yes
+
+    - name: Start Docker Compose services
+      shell: docker-compose up -d
+      args:
+        chdir: "{{ app_directory }}"
+
+    - name: Wait for application to be ready
+      wait_for:
+        host: localhost
+        port: 80
+        delay: 10
+        timeout: 60
+
+    - name: Display application status
+      debug:
+        msg: "E-Commerce application deployed successfully!"

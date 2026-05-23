@@ -1,0 +1,155 @@
+name: Full DevOps Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  # =====================================
+  # 1. TERRAFORM INFRASTRUCTURE
+  # =====================================
+  terraform:
+    name: Provision Infrastructure
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+
+    outputs:
+      instance_ips: ${{ steps.export.outputs.instance_ips }}
+      alb_dns: ${{ steps.export.outputs.alb_dns }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+
+      - name: Export Instance IPs and ALB DNS
+        id: export
+        run: |
+          IPS=$(terraform output -json instance_public_ips | jq -r '.[]' | tr '\n' ',' | sed 's/,$//')
+          echo "instance_ips=$IPS" >> $GITHUB_OUTPUT
+          
+          ALB_DNS=$(terraform output -raw alb_dns_name)
+          echo "alb_dns=$ALB_DNS" >> $GITHUB_OUTPUT
+          
+          echo "Exported IPs: $IPS"
+          echo "ALB DNS: $ALB_DNS"
+
+  # =====================================
+  # 2. ANSIBLE CONFIGURATION
+  # =====================================
+  ansible:
+    name: Configure Servers
+    runs-on: ubuntu-latest
+    needs: terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Install Ansible
+        run: |
+          sudo apt update
+          sudo apt install -y ansible jq
+
+      - name: Setup SSH Key
+        run: |
+          echo "${{ secrets.EC2_KEY }}" > key.pem
+          chmod 600 key.pem
+
+      - name: Generate Inventory
+        run: |
+          echo "[web]" > inventory.ini
+          IPS="${{ needs.terraform.outputs.instance_ips }}"
+          for ip in $(echo "$IPS" | tr ',' ' '); do
+            echo "$ip ansible_user=ec2-user ansible_ssh_private_key_file=../key.pem" >> inventory.ini
+          done
+          cat inventory.ini
+        working-directory: ansible
+
+      - name: Wait for instances to be ready
+        run: |
+          IPS="${{ needs.terraform.outputs.instance_ips }}"
+          for ip in $(echo "$IPS" | tr ',' ' '); do
+            echo "Waiting for $ip to be ready..."
+            for i in {1..30}; do
+              if ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i key.pem ec2-user@$ip 'echo ready' 2>/dev/null; then
+                echo "$ip is ready"
+                break
+              fi
+              echo "Attempt $i: $ip not ready yet, waiting..."
+              sleep 10
+            done
+          done
+
+      - name: Run Ansible Deployment
+        run: |
+          ansible-playbook -i inventory.ini deploy.yml -vv
+        working-directory: ansible
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: "False"
+
+      - name: Display Deployment Info
+        run: |
+          echo "==========================================="
+          echo "Deployment Complete!"
+          echo "==========================================="
+          echo "Application Load Balancer DNS:"
+          echo "http://${{ needs.terraform.outputs.alb_dns }}"
+          echo "==========================================="
+          echo "Wait 2-3 minutes for health checks to pass"
+          echo "==========================================="
+
+  # =====================================
+  # 3. OPTIONAL: TERRAFORM DESTROY
+  # =====================================
+  destroy:
+    name: Destroy Infrastructure (Manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Destroy
+        run: terraform destroy -auto-approve
